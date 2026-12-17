@@ -889,7 +889,10 @@ async def discover_groups(client, cfg, auto):
     if n <= 0:
         return 0
     added = 0
-    for q, country, reg in next_queries(cfg, auto, n):
+    todo = next_queries(cfg, auto, n)
+    if todo:             # v3.4: раньше здесь несколько минут было молчание - люди думали, что программа зависла
+        print('Ищу новые группы: %d запросов, это 3-5 минут. Окно не закрывайте.' % len(todo), flush=True)
+    for i, (q, country, reg) in enumerate(todo, 1):
         try:
             res = await client(tl_functions.contacts.SearchRequest(q=q, limit=20))
         except FloodWaitError as e:
@@ -917,6 +920,8 @@ async def discover_groups(client, cfg, auto):
                 'added': datetime.now(timezone.utc).strftime('%d.%m.%Y'), 'query': q,
             }
             added += 1
+        print('  поиск %d из %d: «%s» - новых групп уже %d' % (i, len(todo), q, added), flush=True)
+        save_auto(auto)      # v3.4: закрыли окно посреди поиска - найденные группы остались
         await asyncio.sleep(random.uniform(10, 18))   # пауза между поисками - против ограничений
     return added
 
@@ -1337,8 +1342,9 @@ async def live():
     seen_contacts = set()
     while True:
         now = datetime.now(timezone.utc)
-        # раз в 6 часов - обновить список чатов; раз в сутки - автопоиск новых групп
-        if last_refresh is None or (now - last_refresh).total_seconds() > 6 * 3600:
+        # v3.4: раз в 2 часа берём СЛЕДУЮЩИЕ группы по очереди (раньше раз в 6 часов - и всегда
+        # одни и те же 40, до остальных очередь не доходила); раз в сутки - автопоиск новых групп
+        if last_refresh is None or (now - last_refresh).total_seconds() > 2 * 3600:
             if last_refresh is not None:
                 try:
                     ensure_access(cfg)   # v3.0: пропуск проверяется заново (и продлевается входом, если кончается)
@@ -1364,6 +1370,7 @@ async def live():
                 targets.append({'peer': peer, 'region': region, 'kind': 'folder'})
             if cfg['auto_search']:
                 for g in auto_targets(cfg, auto):
+                    g['last_run'] = now.isoformat()      # v3.4: отметка очереди - в следующий раз возьмём других
                     t_auto = {'ref': g['username'], 'region': g.get('country') or g.get('region', ''), 'kind': 'auto', 'auto': g}
                     if g.get('id') and g.get('access_hash'):
                         t_auto['peer'] = tl_types.InputPeerChannel(int(g['id']), int(g['access_hash']))
@@ -1385,7 +1392,7 @@ async def live():
                 entities[chat.id] = (chat, tg)
                 await asyncio.sleep(random.uniform(1, 2))
             last_refresh = now
-            print(f'Слежу за чатами: {len(entities)}')
+            print(f'Слежу за чатами: {len(entities)} (через 2 часа возьму следующие по очереди)')
 
         # один круг проверки
         leads, by_dir, alerts = [], {}, []
