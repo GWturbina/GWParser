@@ -1,6 +1,16 @@
 # -*- coding: utf-8 -*-
 # ===========================================================================
-# GW PARSER v3.2 (12.10.2026) - сборщик ищущих из Telegram-чатов.
+# GW PARSER v3.4 (17.12.2026) - сборщик ищущих из Telegram-чатов.
+# v3.4 (17.12.2026, решение Автора):
+#   1) НЕ ТЕРЯЕТ ДНИ: знакомый чат дочитывается с места остановки (до 14 дней назад),
+#      новый чат при первом знакомстве читается за неделю. Раньше - только 26 часов.
+#   2) УКРАИНСКИЙ ПОИСК ГРУПП: «робота Берлін», «лікарі Прага» и поиск по странам:
+#      «українці Німеччина», «работа Германия».
+#   3) НАЙДЕННОЕ НЕ ПРОПАДАЕТ: отправка в копилку порциями по ходу сбора; сайт не
+#      ответил - люди лежат в файле unsent.json и уходят при следующем запуске.
+#   4) Новые группы читаются наравне с урожайными; пустая группа отдыхает 14 дней, а не
+#      бросается навсегда; обрыв интернета больше не закрывает группы.
+#   5) Новые кнопки сервера (здоровье: доход, команда) подхватываются сами.
 # v3.3 (12.10.2026): МЕНЮ ПРИ КАЖДОМ ЗАПУСКЕ значка - собрать сейчас, живой режим,
 #   перечитать за неделю, сменить страну. Ярлыки в Пуске работают как раньше.
 # v3.2: ПРОГРАММА-УСТАНОВЩИК. Собирается на GitHub в GWParser_Setup.exe:
@@ -125,12 +135,16 @@ ARG = next((a for a in ARGS if a not in ('all', 'live', 'setup') and '=' not in 
 # v2.4: страна и направления из ярлыка:  c=DE,PL  d=health
 ARG_C = next((a.split('=', 1)[1] for a in ARGS if a.startswith('c=')), '')
 ARG_D = next((a.split('=', 1)[1] for a in ARGS if a.startswith('d=')), '')
-VERSION = '3.3'
+VERSION = '3.4'
 SUFFIX = ('.' + ARG) if ARG else ''
 CONFIG = os.path.join(HERE, 'config%s.ini' % SUFFIX)
 if not os.path.exists(CONFIG) and ARG:
     CONFIG = os.path.join(HERE, 'config.ini')
 STATE = os.path.join(HERE, 'state%s.json' % SUFFIX)   # докуда дочитали каждый чат
+UNSENT = os.path.join(HERE, 'unsent.json')            # v3.4: найденные, которых сайт ещё не принял
+CATCH_UP_DAYS = 14                                     # v3.4: на сколько дней назад дочитываем знакомый чат
+NEW_CHAT_DAYS = 7                                      # v3.4: новый чат - за неделю
+REST_DAYS = 14                                         # v3.4: отдых пустой группы
 STATS = os.path.join(HERE, 'stats%s.json' % SUFFIX)   # сколько людей дал каждый чат
 SESSION = os.path.join(HERE, 'gw_session')            # вход в Telegram (не удалять)
 
@@ -280,6 +294,8 @@ DIR_TITLES = {
     'jewelry': 'Diamond - украшения',
     'hc_consult': 'Здоровье - совет специалиста',
     'hc_wellness': 'Здоровье - образ жизни',
+    'hc_income': 'Здоровье - доход',
+    'hc_team': 'Здоровье - команда',
     'm2_refugee': 'Метр² - переселенцы',
     'm2_house': 'Метр² - жильё',
     'm2_nature': 'Метр² - жить на природе',
@@ -290,6 +306,12 @@ DIR_TITLES = {
     'job': 'GlobalWay - работа',
 }
 ALL_DIRECTIONS = list(DIR_TITLES.keys())
+
+
+def dir_title(d):
+    return DIR_TITLES.get(d, d)      # v3.4: кнопку, которой программа не знает, назовёт сервер
+
+
 TOKEN_FILE = os.path.join(HERE, 'token.json')   # пропуск кошелька (30 дней). Не передавать другим!
 AUTH = {}                                       # {'token': ...} или {'key': ...}
 
@@ -377,8 +399,7 @@ def ensure_access(cfg):
         try:
             c = api(cfg, {'action': 'check', 'token': tok}, timeout=30)
         except Exception as e:
-            print('Не дозвонился до сервера клуба:', e)
-            sys.exit(1)
+            raise ConnectionError('Не дозвонился до сервера клуба: %s' % e)   # v3.4: живой режим подождёт и повторит
         if c.get('ok') and int(c.get('days_left', 0)) >= 2:
             print('Кошелёк: %s · %s · пропуск ещё %s дн.' % (short_wallet(c.get('wallet')), c.get('why', ''), c.get('days_left')))
             AUTH.clear()
@@ -398,11 +419,13 @@ def remote_classify(cfg, texts):
         part = texts[i:i + 400]
         body = {'action': 'classify', 'wanted': cfg['wanted'], 'texts': part}
         body.update(AUTH)
-        d = api(cfg, body)
+        d = api(cfg, body, timeout=90)   # v3.4: спорные сообщения на сервере читает ИИ - это дольше
         if d['_status'] in (401, 403):
             raise NoAccess(d.get('error') or 'Нет доступа')
         if not isinstance(d.get('dirs'), list) or len(d['dirs']) != len(part):
             raise RuntimeError(d.get('error') or 'сервер не ответил на проверку')
+        if isinstance(d.get('titles'), dict):
+            DIR_TITLES.update({k: v for k, v in d['titles'].items() if k not in DIR_TITLES})
         out.extend(d['dirs'])
     return out
 
@@ -499,12 +522,12 @@ def load_cfg():
     if ARG_D:   # v2.4: направления из ярлыка  d=health
         raw_dirs = ','.join(sum((DIR_GROUPS.get(x.strip(), [x.strip()]) for x in ARG_D.split(',')), []))
     if raw_dirs in ('', 'all', 'все'):
-        wanted = list(ALL_DIRECTIONS)
+        wanted = []          # v3.4: пусто = все кнопки, какие знает сервер
     else:
         wanted = [d.strip() for d in re.split(r'[\s,;]+', raw_dirs) if d.strip() in ALL_DIRECTIONS]
         if not wanted:
             print('В строке directions нет ни одного известного направления. Беру все.')
-            wanted = list(ALL_DIRECTIONS)
+            wanted = []
     # v2.1: список chats может быть пустым - чаты дадут папки GWay и автопоиск
     own_id = int(re.sub(r'\D', '', c.get('api_id', '0') or '') or 0)   # v2.4: пустое поле - понятное сообщение, а не ошибка Python
     own_hash = c.get('api_hash', '').strip()
@@ -678,6 +701,28 @@ GEO = {
 SEARCH_TEMPLATES = ['{c} чат', 'работа {c}', 'украинцы {c}', 'русскоязычные {c}', 'барахолка {c}', 'мамы {c}',
                     # v2.3: группы, где спрашивают о здоровье и где ищут кольца
                     'врачи {c}', 'русскоязычные врачи {c}', 'здоровье {c}', 'невесты {c}', 'свадьба {c}']
+# v3.4: украинские фразы ({c} - город по-украински) и фразы по странам
+SEARCH_TEMPLATES_UA = ['робота {c}', 'українці {c}', 'чат {c}', 'підробіток {c}', 'мами {c}', 'лікарі {c}']
+SEARCH_COUNTRY = ['работа {r}', 'русскоязычные {r}', 'здоровье {r}', 'українці {u}', 'робота {u}', 'лікарі {u}']
+CITY_UA = {
+    'Киев': 'Київ', 'Львов': 'Львів', 'Одесса': 'Одеса', 'Днепр': 'Дніпро', 'Харьков': 'Харків', 'Винница': 'Вінниця', 'Запорожье': 'Запоріжжя',
+    'Ивано-Франковск': 'Івано-Франківськ', 'Ужгород': 'Ужгород', 'Берлин': 'Берлін', 'Мюнхен': 'Мюнхен', 'Гамбург': 'Гамбург', 'Франкфурт': 'Франкфурт',
+    'Кёльн': 'Кельн', 'Дюссельдорф': 'Дюссельдорф', 'Штутгарт': 'Штутгарт', 'Лейпциг': 'Лейпциг', 'Дрезден': 'Дрезден', 'Ганновер': 'Ганновер', 'Нюрнберг': 'Нюрнберг',
+    'Варшава': 'Варшава', 'Краков': 'Краків', 'Вроцлав': 'Вроцлав', 'Гданьск': 'Гданськ', 'Познань': 'Познань', 'Лодзь': 'Лодзь', 'Прага': 'Прага', 'Брно': 'Брно',
+    'Братислава': 'Братислава', 'Вена': 'Відень', 'Цюрих': 'Цюрих', 'Женева': 'Женева', 'Амстердам': 'Амстердам', 'Антверпен': 'Антверпен', 'Брюссель': 'Брюссель',
+    'Париж': 'Париж', 'Ницца': 'Ніцца', 'Мадрид': 'Мадрид', 'Барселона': 'Барселона', 'Валенсия': 'Валенсія', 'Аликанте': 'Аліканте', 'Лиссабон': 'Лісабон',
+    'Рим': 'Рим', 'Милан': 'Мілан', 'Неаполь': 'Неаполь', 'Лондон': 'Лондон', 'Дублин': 'Дублін', 'Хельсинки': 'Гельсінкі', 'Вильнюс': 'Вільнюс', 'Рига': 'Рига',
+    'Таллин': 'Таллінн', 'Кишинёв': 'Кишинів', 'София': 'Софія', 'Афины': 'Афіни', 'Лимассол': 'Лімасол', 'Будапешт': 'Будапешт', 'Тбилиси': 'Тбілісі',
+    'Батуми': 'Батумі', 'Тель-Авив': 'Тель-Авів', 'Стамбул': 'Стамбул', 'Анталья': 'Анталія', 'Нью-Йорк': 'Нью-Йорк', 'Майами': 'Маямі', 'Чикаго': 'Чикаго',
+    'Лос-Анджелес': 'Лос-Анджелес', 'Сиэтл': 'Сіетл', 'Торонто': 'Торонто', 'Ванкувер': 'Ванкувер', 'Монреаль': 'Монреаль', 'Калгари': 'Калгарі', 'Сидней': 'Сідней',
+}
+COUNTRY_UA = {
+    'Украина': 'Україна', 'Германия': 'Німеччина', 'Польша': 'Польща', 'Чехия': 'Чехія', 'Словакия': 'Словаччина', 'Австрия': 'Австрія', 'Швейцария': 'Швейцарія',
+    'Нидерланды': 'Нідерланди', 'Бельгия': 'Бельгія', 'Франция': 'Франція', 'Испания': 'Іспанія', 'Португалия': 'Португалія', 'Италия': 'Італія',
+    'Великобритания': 'Британія', 'Ирландия': 'Ірландія', 'Швеция': 'Швеція', 'Норвегия': 'Норвегія', 'Дания': 'Данія', 'Финляндия': 'Фінляндія',
+    'Литва': 'Литва', 'Латвия': 'Латвія', 'Эстония': 'Естонія', 'Молдова': 'Молдова', 'Румыния': 'Румунія', 'Болгария': 'Болгарія', 'Греция': 'Греція',
+    'Кипр': 'Кіпр', 'Венгрия': 'Угорщина', 'Израиль': 'Ізраїль', 'Турция': 'Туреччина', 'США': 'США', 'Канада': 'Канада', 'Грузия': 'Грузія',
+}
 # Группы, работающие на Россию, - мимо (по названию).
 RU_TITLE_RE = re.compile(r'(росси|russia|москв|moscow|петербург|питер\b|спб\b|рф\b|новосибирск|екатеринбург|казань|краснодар|сочи|днр|лнр)', re.I)
 
@@ -698,6 +743,9 @@ COUNTRY_ROOTS = {
     'Нидерланды': ['нидерланд', 'голланд'], 'Австрия': ['австри'], 'Литва': ['литв'], 'Латвия': ['латви'],
     'Эстония': ['эстони', 'естоні'], 'Кипр': ['кипр', 'кіпр'], 'ОАЭ': ['оаэ', 'эмират', 'дубай'],
     'Таиланд': ['таиланд', 'тайланд'], 'Вьетнам': ['вьетнам', "в'єтнам"], 'Болгария': ['болгари'],
+    'Швеция': ['швеци', 'швеці'], 'Норвегия': ['норвег', 'норвеж'], 'Ирландия': ['ирланд', 'ірланд'], 'Бельгия': ['бельги', 'бельгі'],
+    'Словакия': ['словаки', 'словаччин'], 'Швейцария': ['швейцар'], 'Финляндия': ['финлянд', 'фінлянд'], 'Венгрия': ['венгри', 'угорщин'],
+    'Греция': ['греци', 'греці'], 'Румыния': ['румын', 'румун'],
 }
 
 
@@ -705,6 +753,8 @@ COUNTRY_ROOTS = {
 # и только с начала слова (чтобы «Рим» не находился внутри «примерно»)
 _LET = 'a-zа-яёіїєґ'
 CITY_RES = []
+for _ru, _ua in CITY_UA.items():          # v3.4: узнаём и украинские названия городов
+    CITY_TO_COUNTRY.setdefault(_ua.lower(), CITY_TO_COUNTRY[_ru.lower()])
 for _city, _country in CITY_TO_COUNTRY.items():
     _root = _city if len(_city) <= 4 else _city[:max(4, len(_city) - 2)]
     CITY_RES.append((re.compile('(?<![' + _LET + '])' + re.escape(_root), re.I), _country))
@@ -749,7 +799,7 @@ COUNTRY_CODES = {
 }
 # v2.4: группы направлений для ярлыков  d=health
 DIR_GROUPS = {
-    'work': ['job', 'team', 'debt', 'tools'], 'health': ['hc_consult', 'hc_wellness'],
+    'work': ['job', 'team', 'debt', 'tools'], 'health': ['hc_consult', 'hc_wellness', 'hc_income', 'hc_team'],
     'metr': ['m2_house', 'm2_refugee', 'm2_nature', 'm2_business'], 'diamond': ['jewelry'],
 }
 
@@ -799,9 +849,27 @@ def next_queries(cfg, auto, n):
             for c in cities:
                 for tpl in SEARCH_TEMPLATES:
                     cands.append((tpl.format(c=c), country, reg))
+                if c in CITY_UA:             # v3.4: и по-украински
+                    for tpl in SEARCH_TEMPLATES_UA:
+                        cands.append((tpl.format(c=CITY_UA[c]), country, reg))
+    cands = list(dict.fromkeys(cands))
     random.shuffle(cands)
+    # v3.4: поиск по стране целиком - фраз мало, а группы самые большие
+    first = []
+    for reg in macro_regions(cfg):
+        for country in GEO[reg]:
+            if only and country not in only:
+                continue
+            for tpl in SEARCH_COUNTRY:
+                if '{u}' in tpl and country not in COUNTRY_UA:
+                    continue
+                first.append((tpl.format(r=country, u=COUNTRY_UA.get(country, '')), country, reg))
+    random.shuffle(first)
+    mixed = []                               # чередуем: фраза по стране, фраза по городу
+    for i in range(max(len(first), len(cands))):
+        mixed += first[i:i + 1] + cands[i:i + 1]
     fresh = []
-    for q, country, reg in cands:
+    for q, country, reg in mixed:
         last = auto['queries'].get(q)
         if last:
             try:
@@ -857,11 +925,35 @@ def auto_targets(cfg, auto):
     """Какие найденные группы читать сегодня: сначала те, что дают людей, потом новые."""
     want = set(macro_regions(cfg))
     only = set(cfg.get('countries') or [])   # v2.4
+    today = datetime.now(timezone.utc)
+
+    def rested(g):      # v3.4: три пустых захода - группа отдыхает REST_DAYS, а не бросается навсегда
+        if int(g.get('empty_runs', 0)) < 3:
+            return True
+        try:
+            return (today - datetime.fromisoformat(g.get('last_run', ''))).days >= REST_DAYS
+        except Exception:
+            return True
     alive = [g for g in auto['groups'].values()
-             if not g.get('closed') and g.get('empty_runs', 0) < 3 and g.get('region') in want
+             if not g.get('closed') and rested(g) and g.get('region') in want
              and (not only or g.get('country') in only)]
-    alive.sort(key=lambda g: (-int(g.get('found', 0)), int(g.get('runs', 0))))
-    return alive[:cfg['groups_per_run']]
+    # v3.4: место поровну - урожайным и тем, кого читали реже. Раньше 40 урожайных
+    # занимали весь запуск, и до новых групп очередь не доходила.
+    n = cfg['groups_per_run']
+    good = sorted([g for g in alive if int(g.get('found', 0)) > 0], key=lambda g: (g.get('last_run', ''), -int(g.get('found', 0))))
+    rest = sorted([g for g in alive if int(g.get('found', 0)) <= 0], key=lambda g: (int(g.get('runs', 0)), g.get('last_run', '')))
+    return (good[:max(n // 2, n - len(rest))] + rest)[:n]
+
+
+# v3.4: закрываем группу только когда Telegram прямо сказал, что её нет или она закрыта.
+# Обрыв интернета - не повод бросать группу навсегда.
+def group_is_gone(e):
+    return type(e).__name__ in ('ChannelPrivateError', 'ChannelInvalidError', 'UsernameNotOccupiedError', 'UsernameInvalidError') or 'No user has' in str(e)
+
+
+def read_since(last_id, full=False):
+    """С какого времени читать чат: знакомый - с места остановки, новый - за неделю."""
+    return datetime.now(timezone.utc) - timedelta(days=CATCH_UP_DAYS if last_id and not full else NEW_CHAT_DAYS)
 
 
 async def folder_targets(client, prefix):
@@ -894,24 +986,23 @@ async def harvest():
 
     st = load_state()
     stats = load_stats()
-    hours = cfg['hours_back']
     if FULL:
         # перечитываем всё за неделю, память этого захода не учитываем
         st = {}
-        hours = max(hours, 168)
-        print('РЕЖИМ ПЕРЕЧИТЫВАНИЯ: смотрю за последние %d ч, память не учитываю.' % hours)
+        print('РЕЖИМ ПЕРЕЧИТЫВАНИЯ: смотрю за последние %d дней, память не учитываю.' % NEW_CHAT_DAYS)
         print('Тех, кого уже отправляли, склад отсеет как повторы - это нормально.')
         print()
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    resend(cfg)              # v3.4: сначала те, кого сайт не принял в прошлый раз
     client = TelegramClient(SESSION, cfg['api_id'], cfg['api_hash'])
     await tg_login(client)   # v3.1: первый раз - вход по QR-коду (или номер и код)
     me = await client.get_me()
     print(f'Вошёл как: {me.first_name or ""} @{me.username or me.id}')
     print('Программа: версия %s%s' % (VERSION, (' · Пакет: ' + cfg['package']) if cfg.get('package') else ''))   # v2.4
-    print('Собираю направления: ' + ', '.join(DIR_TITLES[d] for d in cfg['wanted']))
+    print('Собираю направления: ' + (', '.join(dir_title(d) for d in cfg['wanted']) or 'все'))
 
     leads, seen_contacts = [], set()
     by_dir = {}
+    sent_total = found_total = 0
     # v2.1: что читаем сегодня - чаты из config.ini, папки GWay, автопоиск
     print('Части света: ' + ', '.join(macro_regions(cfg)))
     if cfg.get('countries'):
@@ -944,7 +1035,8 @@ async def harvest():
             break
         except Exception as e:
             if tg['kind'] == 'auto':
-                tg['auto']['closed'] = True          # группа закрыта или пропала - больше не читаем
+                if group_is_gone(e):
+                    tg['auto']['closed'] = True      # группа закрыта или пропала - больше не читаем
             else:
                 print(f'  [{ref or "чат из папки"}] не открылся: {e}. Рабочий аккаунт вступил в этот чат?')
             continue
@@ -960,9 +1052,10 @@ async def harvest():
         chat_region = (tg['region'] or detect_country(title)) if tg['kind'] == 'config' else (detect_country(title) or tg['region'])
         last_id = int(st.get(str(chat.id), 0))
         newest_id, got, looked = last_id, 0, 0
+        since = read_since(last_id, FULL)
         try:
             batch = []   # v3.0: сначала читаем чат, потом одной пачкой - на проверку серверу
-            async for msg in client.iter_messages(chat, limit=800):
+            async for msg in client.iter_messages(chat, limit=1200):
                 if msg.id <= last_id:
                     break
                 if msg.date and msg.date < since:
@@ -972,7 +1065,7 @@ async def harvest():
                 text = (msg.message or '').strip()
                 if ok_len(text):
                     batch.append((msg, text))
-            dirs = remote_classify(cfg, [t for _m, t in batch]) if batch else []
+            dirs = (await asyncio.to_thread(remote_classify, cfg, [t for _m, t in batch])) if batch else []
             for (msg, text), direction in zip(batch, dirs):
                 # к какой кнопке относится (или ни к какой) - ответ сервера
                 if not direction:
@@ -1022,16 +1115,26 @@ async def harvest():
             break
         except FloodWaitError as e:
             print(f'  [{title}] Telegram просит паузу {e.seconds}с - чат пропущен, доберём в следующий раз.')
+            continue       # v3.4: не отмечаем прочитанным
         except Exception as e:
             print(f'  [{title}] ошибка чтения: {e}')
-            if 'проверку' in str(e) or isinstance(e, requests.RequestException):
-                continue   # сервер не ответил - этот чат перечитаем в следующий раз
+            continue       # v3.4: любая ошибка - чат перечитаем в следующий раз
         st[str(chat.id)] = newest_id
         if tg['kind'] == 'auto':
             ag = tg['auto']
             ag['runs'] = int(ag.get('runs', 0)) + 1
             ag['found'] = int(ag.get('found', 0)) + got
-            ag['empty_runs'] = 0 if got else int(ag.get('empty_runs', 0)) + 1
+            # v3.4: пустой заход считаем не чаще раза в сутки - три запуска подряд за вечер не усыпляют группу
+            try:
+                long_ago = (datetime.now(timezone.utc) - datetime.fromisoformat(ag.get('empty_at', ''))).total_seconds() > 20 * 3600
+            except Exception:
+                long_ago = True
+            if got:
+                ag['empty_runs'] = 0
+            elif long_ago:
+                ag['empty_runs'] = int(ag.get('empty_runs', 0)) + 1
+                ag['empty_at'] = datetime.now(timezone.utc).isoformat()
+            ag['last_run'] = datetime.now(timezone.utc).isoformat()
             if got:
                 ag['last_found'] = datetime.now(timezone.utc).strftime('%d.%m.%Y')
         cs = stats.setdefault(ref, {'runs': 0, 'found': 0, 'last_found': ''})
@@ -1041,6 +1144,14 @@ async def harvest():
         if got:
             cs['last_found'] = datetime.now(timezone.utc).strftime('%d.%m.%Y')
         print(f'  [{title}] просмотрено {looked}, ищущих {got}' + ('  (автопоиск)' if tg['kind'] == 'auto' else ''))
+        # v3.4: сдаём по ходу дела - закрыли окно посреди сбора, найденное уже в копилке
+        if len(leads) >= 30:
+            found_total += len(leads)
+            sent_total += await asyncio.to_thread(send_to_pool, cfg, leads, by_dir, True)
+            leads = []
+            save_state(st)
+            print(f'  ... отправлено в копилку, новых пока {sent_total}')
+        save_auto(auto)
         await asyncio.sleep(random.uniform(3, 6))   # вежливая пауза между чатами
 
     await client.disconnect()
@@ -1053,36 +1164,72 @@ async def harvest():
         for g in good[:10]:
             print('   %-30s %-14s людей: %d' % (g['title'][:30], (g.get('country') or g.get('region', ''))[:14], int(g['found'])))
         print('   Лучшие группы можно добавить в свою папку GWay - тогда они читаются каждый раз.')
-    save_state(st)
+    found_total += len(leads)
+    if leads:                # остаток; сайт не принял - ляжет в unsent.json
+        sent_total += send_to_pool(cfg, leads, by_dir, quiet=True)
+    save_state(st)           # «прочитано» пишем после сдачи
     save_stats(stats)
-    report_chats(stats, cfg['chats'])
+    if cfg['chats']:
+        report_chats(stats, cfg['chats'])
 
     if stopped:
         return
-    if not leads:
-        print('Новых ищущих в этот заход нет. Это нормально - запускай ежедневно.')
+    if not found_total:
+        print('Новых ищущих в этот заход нет. Запускайте каждый день или включите живой режим.')
         return
+    print('')
+    print('ГОТОВО. Найдено людей: %d. По направлениям:' % found_total)
+    for d, k in sorted(by_dir.items(), key=lambda x: -x[1]):
+        print('   %-38s %d' % (dir_title(d), k))
+    print('Новых в копилку клуба: %d (остальные - повторы, отсеяны проверкой или ждут досылки).' % sent_total)
 
-    send_to_pool(cfg, leads, by_dir)
+
+def load_unsent():
+    try:
+        with open(UNSENT, encoding='utf-8') as f:
+            d = json.load(f)
+            return d if isinstance(d, list) else []
+    except Exception:
+        return []
 
 
-def send_to_pool(cfg, leads, by_dir, quiet=False):
+def save_unsent(items):
+    try:
+        if items:
+            with open(UNSENT, 'w', encoding='utf-8') as f:
+                json.dump(items[-1000:], f, ensure_ascii=False)
+        elif os.path.exists(UNSENT):
+            os.remove(UNSENT)
+    except Exception as e:
+        print('  Не записался файл неотправленных:', e)
+
+
+def resend(cfg, quiet=False):
+    """v3.4: досылаем тех, кого сайт не принял в прошлый раз."""
+    items = load_unsent()
+    if not items:
+        return 0
+    if not quiet:
+        print('Досылаю неотправленных с прошлого раза: %d' % len(items))
+    n = send_to_pool(cfg, items, {}, quiet=True, from_file=True)
+    return n
+
+
+def send_to_pool(cfg, leads, by_dir, quiet=False, from_file=False):
     """Отправка в копилку клуба: каждое направление и страна - своей пачкой."""
     if not quiet:
-        print(f'Собрано {len(leads)}. По направлениям:')
-        for d in ALL_DIRECTIONS:
-            if by_dir.get(d):
-                print('   %-38s %d' % (DIR_TITLES[d], by_dir[d]))
-        print('Отправляю на склад...')
+        print(f'Собрано {len(leads)}. Отправляю в копилку...')
     # v2.0: каждое направление и каждая страна - отдельной пачкой, в свою копилку
     groups = {}
     for ld in leads:
         groups.setdefault((ld['direction'], ld['_region']), []).append(ld)
     total_stored = total_sieved = total_dup = 0
+    failed = []          # v3.4: кого сайт не принял
     for (g_dir, g_reg), g_leads in groups.items():
         clean = [{k: v for k, v in ld.items() if k not in ('direction', '_region')} for ld in g_leads]
         for i in range(0, len(clean), 40):
             batch = clean[i:i + 40]
+            whole = g_leads[i:i + 40]
             try:
                 body = {
                     'ingest': True,
@@ -1091,10 +1238,11 @@ def send_to_pool(cfg, leads, by_dir, quiet=False):
                     'leads': batch,
                 }
                 body.update(AUTH)   # v3.0: пропуск кошелька (или старый ключ Автора)
-                r = requests.post(cfg['server'], json=body, timeout=60)
+                r = requests.post(cfg['server'], json=body, timeout=120)
                 d = r.json()
                 if r.status_code != 200 or d.get('error'):
-                    print('  Склад отказал:', d.get('error', r.status_code))
+                    print('  Копилка не приняла (дошлю в следующий раз):', d.get('error', r.status_code))
+                    failed += whole
                     continue
                 if not quiet:
                     print('   %-38s %-12s новых: %s, отсеяно: %s, повторы: %s' % (
@@ -1103,7 +1251,13 @@ def send_to_pool(cfg, leads, by_dir, quiet=False):
                 total_sieved += int(d.get('sieved', 0))
                 total_dup += int(d.get('duplicates', 0))
             except Exception as e:
-                print('  Не дозвонился до склада:', e)
+                print('  Не дозвонился до копилки (дошлю в следующий раз):', e)
+                failed += whole
+    # v3.4: при досылке файл заменяем остатком, иначе - дописываем
+    if from_file:
+        save_unsent(failed)
+    elif failed:
+        save_unsent(load_unsent() + failed)
 
     if not quiet:
         print('ГОТОВО. Новых в копилку:', total_stored,
@@ -1125,6 +1279,8 @@ FIRST_TOUCH = {
     'tools': 'вы писали, что нужны клиенты для вашего дела',
     'hc_consult': 'вы спрашивали совета по здоровью',
     'hc_wellness': 'вы писали, что хотите заняться здоровьем',
+    'hc_income': 'вы писали, что ищете дело в теме здоровья',
+    'hc_team': 'вы писали, что ищете команду',
     'm2_house': 'вы писали, что ищете жильё',
     'm2_refugee': 'вы писали, что ищете жильё и работу после переезда',
     'm2_nature': 'вы писали, что мечтаете жить на природе',
@@ -1139,7 +1295,7 @@ def alert_text(ld, chat_title):
     touch = '%s Мне попалось ваше сообщение в чате «%s» - %s. Ещё актуально?' % (
         hello, chat_title[:60], FIRST_TOUCH.get(ld['direction'], 'вы писали'))
     lines = [
-        '🔔 %s · %s' % (DIR_TITLES.get(ld['direction'], ld['direction']), ld['_region'] or 'страна не указана'),
+        '🔔 %s · %s' % (dir_title(ld['direction']), ld['_region'] or 'страна не указана'),
         'Чат: %s' % chat_title[:80],
         '«%s»' % ld['quote'][:400],
         'Кому писать: %s' % (ld['contact'] or 'нет открытого ника - ответьте в чате по ссылке'),
@@ -1174,7 +1330,7 @@ async def live():
     print('ЖИВОЙ РЕЖИМ: проверка каждые %d мин. Уведомления: %s. В копилку клуба: %s.' % (
         cfg['live_minutes'], 'Избранное' if notify_peer == 'me' else notify, 'да' if cfg['live_to_pool'] else 'нет'))
     print('Остановить - закрыть окно или Ctrl+C.')
-    print('Собираю направления: ' + ', '.join(DIR_TITLES[d] for d in cfg['wanted']))
+    print('Собираю направления: ' + (', '.join(dir_title(d) for d in cfg['wanted']) or 'все'))
 
     entities = {}          # chat.id -> (entity, region-from-config-or-folder, kind, auto-record)
     last_refresh = None
@@ -1184,7 +1340,12 @@ async def live():
         # раз в 6 часов - обновить список чатов; раз в сутки - автопоиск новых групп
         if last_refresh is None or (now - last_refresh).total_seconds() > 6 * 3600:
             if last_refresh is not None:
-                ensure_access(cfg)   # v3.0: пропуск проверяется заново (и продлевается входом, если кончается)
+                try:
+                    ensure_access(cfg)   # v3.0: пропуск проверяется заново (и продлевается входом, если кончается)
+                except ConnectionError as e:     # v3.4: нет интернета - подождать, а не закрыться
+                    print('  %s. Повторю через 5 минут.' % e)
+                    await asyncio.sleep(300)
+                    continue
             if cfg['auto_search']:
                 last_disc = auto.get('last_discovery')
                 fresh = True
@@ -1215,8 +1376,8 @@ async def live():
                 except FloodWaitError as e:
                     print(f'  Telegram просит паузу {e.seconds}с - остальные чаты подключу позже.')
                     break
-                except Exception:
-                    if tg['kind'] == 'auto':
+                except Exception as e:
+                    if tg['kind'] == 'auto' and group_is_gone(e):   # v3.4
                         tg['auto']['closed'] = True
                     continue
                 if chat.id in entities or RU_TITLE_RE.search(getattr(chat, 'title', '') or ''):
@@ -1234,17 +1395,17 @@ async def live():
             region = (tg['region'] or detect_country(title)) if tg['kind'] == 'config' else (detect_country(title) or tg['region'])
             last_id = int(st.get(str(chat_id), 0))
             newest_id, got = last_id, 0
-            since = datetime.now(timezone.utc) - timedelta(hours=cfg['hours_back'])
+            since = read_since(last_id)   # v3.4
             try:
                 batch = []   # v3.0: пачкой на проверку серверу
-                async for msg in client.iter_messages(chat, limit=200):
+                async for msg in client.iter_messages(chat, limit=1200):
                     if msg.id <= last_id or (msg.date and msg.date < since):
                         break
                     newest_id = max(newest_id, msg.id)
                     text = (msg.message or '').strip()
                     if ok_len(text):
                         batch.append((msg, text))
-                dirs = remote_classify(cfg, [t for _m, t in batch]) if batch else []
+                dirs = (await asyncio.to_thread(remote_classify, cfg, [t for _m, t in batch])) if batch else []
                 for (msg, text), direction in zip(batch, dirs):
                     if not direction:
                         continue
@@ -1267,7 +1428,9 @@ async def live():
                         'quote': quote, 'note': f'Чат: {title}', 'hook': '', '_region': region,
                     }
                     leads.append(ld)
-                    alerts.append(alert_text(ld, title))
+                    # v3.4: в уведомления - только за сутки (новый чат читается за неделю), в копилку - все
+                    if not msg.date or (datetime.now(timezone.utc) - msg.date).total_seconds() < 86400:
+                        alerts.append(alert_text(ld, title))
                     by_dir[direction] = by_dir.get(direction, 0) + 1
                     got += 1
             except NoAccess as e:
@@ -1296,12 +1459,15 @@ async def live():
                     tg['auto']['found'] = int(tg['auto'].get('found', 0)) + got
                     tg['auto']['last_found'] = cs['last_found']
             await asyncio.sleep(random.uniform(2, 4))
-        save_state(st)
         save_stats(stats)
         save_auto(auto)
+        await asyncio.to_thread(resend, cfg, True)   # v3.4: кого сайт не принял раньше
 
         stamp = datetime.now().strftime('%H:%M')
-        if alerts:
+        if leads:
+            # v3.4: сначала копилка клуба, потом уведомления
+            stored = (await asyncio.to_thread(send_to_pool, cfg, leads, by_dir, True)) if cfg['live_to_pool'] else 0
+            save_state(st)
             # уведомления: до 5 человек в одном сообщении, чтобы не засыпать чат
             for i in range(0, len(alerts), 5):
                 try:
@@ -1309,10 +1475,10 @@ async def live():
                 except Exception as e:
                     print('  Уведомление не ушло:', e)
                 await asyncio.sleep(2)
-            stored = send_to_pool(cfg, leads, by_dir, quiet=True) if cfg['live_to_pool'] else 0
-            print(f'{stamp}  найдено {len(leads)}: ' + ', '.join('%s %d' % (DIR_TITLES[d], n) for d, n in by_dir.items())
+            print(f'{stamp}  найдено {len(leads)}: ' + ', '.join('%s %d' % (dir_title(d), n) for d, n in by_dir.items())
                   + (f'  | в копилку новых: {stored}' if cfg['live_to_pool'] else ''))
         else:
+            save_state(st)
             print(f'{stamp}  новых ищущих нет')
         await asyncio.sleep(cfg['live_minutes'] * 60)
 
