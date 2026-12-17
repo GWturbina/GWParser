@@ -827,6 +827,12 @@ def load_auto():
             d = json.load(f)
             d.setdefault('queries', {})
             d.setdefault('groups', {})
+            # v3.4: старая версия при любой ошибке закрывала группу навсегда, и живые группы
+            # пропадали молча. Один раз открываем все заново; мёртвые закроются сами.
+            if not d.get('reopened_34'):
+                for g in d['groups'].values():
+                    g['closed'] = False
+                d['reopened_34'] = True
             return d
     except Exception:
         return {'queries': {}, 'groups': {}}
@@ -952,8 +958,41 @@ def auto_targets(cfg, auto):
 
 # v3.4: закрываем группу только когда Telegram прямо сказал, что её нет или она закрыта.
 # Обрыв интернета - не повод бросать группу навсегда.
+# v3.4: «ключ» группы (access_hash) у каждого аккаунта Telegram свой. Список групп собран
+# под одним аккаунтом, вошли под другим - ключи не подходят. Тогда открываем группу по её
+# имени (@имя) и запоминаем новый ключ: это нужно один раз на группу.
+RESOLVE = {'stop': False, 'fixed': 0}
+
+
+async def open_chat(client, tg, ref):
+    from telethon.errors import RPCError
+    if 'peer' not in tg:
+        return await client.get_entity(ref)
+    try:
+        return await client.get_entity(tg['peer'])
+    except FloodWaitError:
+        raise
+    except (RPCError, ValueError):
+        if tg['kind'] != 'auto' or not ref:
+            raise
+    if RESOLVE['stop']:
+        raise RuntimeError('группа ждёт следующего раза')
+    try:
+        chat = await client.get_entity(ref)
+    except FloodWaitError as e:
+        RESOLVE['stop'] = True      # имена сегодня больше не спрашиваем, остальные группы читаем дальше
+        print('  Telegram просит паузу с поиском групп по имени (%d с) - остальные подключу позже.' % e.seconds)
+        raise RuntimeError('группа ждёт следующего раза')
+    if getattr(chat, 'access_hash', None):
+        tg['auto']['id'] = chat.id
+        tg['auto']['access_hash'] = chat.access_hash
+        RESOLVE['fixed'] += 1
+    await asyncio.sleep(random.uniform(2, 4))
+    return chat
+
+
 def group_is_gone(e):
-    return type(e).__name__ in ('ChannelPrivateError', 'ChannelInvalidError', 'UsernameNotOccupiedError', 'UsernameInvalidError') or 'No user has' in str(e)
+    return type(e).__name__ in ('ChannelPrivateError', 'UsernameNotOccupiedError', 'UsernameInvalidError') or 'No user has' in str(e)
 
 
 def read_since(last_id, full=False):
@@ -1029,17 +1068,20 @@ async def harvest():
                 t_auto['peer'] = tl_types.InputPeerChannel(int(g['id']), int(g['access_hash']))
             targets.append(t_auto)
     seen_chats = set()
+    not_open = 0             # v3.4: сколько групп не открылось - больше не молчим об этом
     stopped = False
+    print('Читаю чаты: %d' % len(targets), flush=True)
     for tg in targets:
         ref = tg.get('ref') or ''
         ref = ref.replace('https://t.me/', '').replace('t.me/', '').strip('/@ ')
         try:
-            chat = await client.get_entity(tg['peer'] if 'peer' in tg else ref)
+            chat = await open_chat(client, tg, ref)
         except FloodWaitError as e:
             print(f'  Telegram просит паузу {e.seconds}с - остальные чаты доберём в следующий раз.')
             break
         except Exception as e:
             if tg['kind'] == 'auto':
+                not_open += 1
                 if group_is_gone(e):
                     tg['auto']['closed'] = True      # группа закрыта или пропала - больше не читаем
             else:
@@ -1161,6 +1203,8 @@ async def harvest():
 
     await client.disconnect()
     save_auto(auto)
+    if not_open or RESOLVE['fixed']:
+        print('Группы: открыто заново по имени %d, не открылось %d.' % (RESOLVE['fixed'], not_open))
     if cfg['auto_search'] and auto['groups']:
         live = [g for g in auto['groups'].values() if not g.get('closed') and g.get('empty_runs', 0) < 3]
         good = sorted([g for g in live if g.get('found')], key=lambda g: -int(g['found']))
@@ -1376,10 +1420,11 @@ async def live():
                         t_auto['peer'] = tl_types.InputPeerChannel(int(g['id']), int(g['access_hash']))
                     targets.append(t_auto)
             entities = {}
+            RESOLVE['stop'] = False
             for tg in targets:
                 ref = (tg.get('ref') or '').replace('https://t.me/', '').replace('t.me/', '').strip('/@ ')
                 try:
-                    chat = await client.get_entity(tg['peer'] if 'peer' in tg else ref)
+                    chat = await open_chat(client, tg, ref)
                 except FloodWaitError as e:
                     print(f'  Telegram просит паузу {e.seconds}с - остальные чаты подключу позже.')
                     break
